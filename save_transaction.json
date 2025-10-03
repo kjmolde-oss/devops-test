@@ -1,0 +1,118 @@
+{
+  "name": "NDJSON to SQL (Safe Insert & DevOps)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            { "field": "minutes", "value": 10 }
+          ]
+        }
+      },
+      "name": "Cron Trigger",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [200, 250]
+    },
+    {
+      "parameters": {
+        "command": "split -l 1000 -a 4 /data/filtered_transactions.ndjson /tmp/chunk_ && ls /tmp/chunk_*"
+      },
+      "name": "Split NDJSON",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [500, 250]
+    },
+    {
+      "parameters": {
+        "functionCode": "const paths = items[0].json.stdout.split('\\n').map(x => x.trim()).filter(x => x);\nreturn paths.map(p => ({ json: { file: p, command: `cat ${p}` } }));"
+      },
+      "name": "Extract File Paths",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [800, 250]
+    },
+    {
+      "parameters": {},
+      "name": "Split In Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 1,
+      "position": [1100, 250]
+    },
+    {
+      "parameters": { "command": "={{$json.command}}" },
+      "name": "Read Chunk",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [1400, 250]
+    },
+    {
+      "parameters": {
+        "functionCode": "const lines = items[0].json.stdout.split('\\n');\nreturn lines.filter(l => l.trim()).map(line => {\n  try {\n    const obj = JSON.parse(line);\n    if (!obj.referenceNumber || obj.referenceNumber === 'null') return null;\n    if (!('signature' in obj)) obj.signature = null;\n\n    return { json: {\n      reference_number: obj.referenceNumber,\n      data: JSON.stringify(obj),\n      created_at: obj.date || new Date().toISOString(),\n      is_receiving: obj.isReceiving ? 1 : 0,\n      is_processed: 0,\n      status: obj.status || null,\n      final_status: null,\n      signature: obj.signature,\n      file: $json.file\n    }};\n  } catch (e) { return null; }\n}).filter(x => x !== null);"
+      },
+      "name": "Parse NDJSON Chunk",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [1700, 250]
+    },
+    {
+      "parameters": {
+        "query": "MERGE [Transaction_Logs].[dbo].[transactions_transactionlog] AS Target\nUSING (\n  SELECT '{{ $json.reference_number }}' AS reference_number,\n         '{{ $json.data }}' AS data,\n         '{{ $json.created_at }}' AS created_at,\n         {{ $json.is_receiving }} AS is_receiving,\n         {{ $json.is_processed }} AS is_processed,\n         '{{ $json.status }}' AS status,\n         NULL AS final_status,\n         '{{ $json.signature }}' AS signature\n) AS Src\nON Target.reference_number = Src.reference_number\nWHEN MATCHED AND Src.reference_number IS NOT NULL THEN\n  UPDATE SET data = Src.data, status = Src.status, signature = Src.signature, updated_at = GETDATE()\nWHEN NOT MATCHED AND Src.reference_number IS NOT NULL THEN\n  INSERT (reference_number, data, created_at, is_receiving, is_processed, status, final_status, signature)\n  VALUES (Src.reference_number, Src.data, Src.created_at, Src.is_receiving, Src.is_processed, Src.status, Src.final_status, Src.signature);"
+      },
+      "name": "Insert into SQL Server",
+      "type": "n8n-nodes-base.microsoftSql",
+      "typeVersion": 1,
+      "position": [2000, 250],
+      "credentials": { "microsoftSql": { "id": "", "name": "SQL Server Connection" } }
+    },
+    {
+      "parameters": { "command": "rm -f {{$json.file}}" },
+      "name": "Delete Processed Chunk",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [2300, 250]
+    },
+    {
+      "parameters": { "functionCode": "return [{json:{status:\"success\", timestamp:new Date().toISOString(), message:`Processed batch at ${new Date().toISOString()}`}}];" },
+      "name": "Health Check Logger",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [2600, 250]
+    },
+    {
+      "parameters": {
+        "channel": "alerts",
+        "text": "⚠️ Error in NDJSON → SQL workflow!\n\n{{$json.error.message || 'Unknown error'}}"
+      },
+      "name": "Send Slack Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 1,
+      "position": [2000, 500],
+      "credentials": { "slackApi" : { "id": "", "name": "Slack Monitoring" } }
+    },
+    {
+      "parameters": {},
+      "name": "Error Catcher",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [1700, 500]
+    }
+  ],
+  "connections": {
+    "Cron Trigger": { "main": [[{ "node": "Split NDJSON", "type": "main", "index": 0 }]] },
+    "Split NDJSON": { "main": [[{ "node": "Extract File Paths", "type": "main", "index": 0 }]] },
+    "Extract File Paths": { "main": [[{ "node": "Split In Batches", "type": "main", "index": 0 }]] },
+    "Split In Batches": { "main": [[{ "node": "Read Chunk", "type": "main", "index": 0 }]] },
+    "Read Chunk": { "main": [[{ "node": "Parse NDJSON Chunk", "type": "main", "index": 0 }]] },
+    "Parse NDJSON Chunk": { "main": [[{ "node": "Insert into SQL Server", "type": "main", "index": 0 }]] },
+    "Insert into SQL Server": {
+      "main": [
+        [{ "node": "Delete Processed Chunk", "type": "main", "index": 0 }],
+        [{ "node": "Split In Batches", "type": "main", "index": 1 }]
+      ]
+    },
+    "Delete Processed Chunk": { "main": [[{ "node": "Health Check Logger", "type": "main", "index": 0 }]] },
+    "Error Catcher": { "main": [[{ "node": "Send Slack Alert", "type": "main", "index": 0 }]] }
+  },
+  "active": true
+}

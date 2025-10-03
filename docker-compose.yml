@@ -1,0 +1,42 @@
+version: "3.9"
+
+services:
+  # SERVICE 1: The N8N workflow automation tool
+  n8n:
+    image: n8nio/n8n
+    container_name: n8n
+    
+    # CRITICAL: Security and Configuration
+    environment:
+      - N8N_BASIC_AUTH_USER=admin_user
+      - N8N_BASIC_AUTH_PASSWORD=YourStrongSecurePassword123! # <<< CHANGE THIS!
+      - GENERIC_TIMEZONE=Asia/Manila # <<< CHANGE THIS!
+      
+    ports:
+      - "5678:5678"
+      
+    volumes:
+      # Persists N8N data (workflows, credentials)
+      - ./n8n_storage:/home/node/.n8n
+      # CORRECTED: Maps the host's 'data' subfolder to the container's '/data' folder for input
+      - ./data:/data 
+      
+    restart: unless-stopped
+    
+  # SERVICE 2: Your custom Python script image
+  extractor:
+    build: .
+    container_name: transaction_logs_extractor
+    
+    volumes:
+      # Input Data: The script reads from /data (which is ./data on host)
+      - ./data:/data
+      # Output Data: The script writes to /app/output (which is ./data_output on host)
+      - ./data_output:/app/output
+      # Optional: If your script needs access to its own source code
+      # - ./:/app 
+      
+    # You MUST update your Python script to save files to /app/output/
+    command: ["python", "extract_transactions.py"]
+    
+    restart: "no"
